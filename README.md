@@ -1,10 +1,20 @@
+<div align="center">
+  <img src="assets/logo.png" alt="Omni-Harness Logo" width="860"/>
+</div>
+
 # Omni-Harness: Autonomous Python AI Agent Harness for Kimi, OpenCode & Playwright
+
+<div align="center">
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Playwright](https://img.shields.io/badge/Playwright-Chromium-45ba4b.svg)](https://playwright.dev/python/)
 [![OpenCode](https://img.shields.io/badge/OpenCode-Server%20API-black.svg)](https://opencode.ai/docs)
-[![Kimi API](https://img.shields.io/badge/Moonshot%20AI-Kimi%20K3-6e40c9.svg)](https://platform.moonshot.ai/docs)
+[![Kimi API](https://img.shields.io/badge/Moonshot%20AI-Kimi%20K2-6e40c9.svg)](https://platform.moonshot.ai/docs)
+[![Tests](https://img.shields.io/badge/tests-12%20passed-brightgreen.svg)](#)
+[![Ruff](https://img.shields.io/badge/ruff-passing-blue.svg)](https://docs.astral.sh/ruff/)
+
+</div>
 
 **Omni-Harness** is an open-source, production-ready **autonomous AI agent harness** built in Python 3.11+. It pairs Moonshot AI's **Kimi K3** reasoning model with a **Playwright LLM browser agent**, an **OpenCode Python integration** for multi-file software engineering, Model Context Protocol (**MCP**) extensibility, and async SQLite checkpointing. Unlike brittle single-turn chat wrappers, Omni-Harness executes multi-step ReAct loops with context compaction, Pydantic tool validation, and a human-in-the-loop approval gate for destructive actions.
 

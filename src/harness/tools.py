@@ -10,7 +10,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
+import httpx
 from pydantic import BaseModel, Field
 
 from harness.browser import BrowserManager
@@ -63,6 +65,35 @@ class WriteFileArgs(BaseModel):
     path: str = Field(..., min_length=1, description="Path to the file to write.")
     content: str = Field(..., description="Text content to write.")
     append: bool = Field(default=False, description="Append instead of overwriting.")
+
+
+class EditFileArgs(BaseModel):
+    """Arguments for exact search-and-replace editing of a file."""
+
+    path: str = Field(..., min_length=1, description="Path to the file to edit.")
+    target: str = Field(..., min_length=1, description="Exact existing substring to replace.")
+    replacement: str = Field(..., description="Replacement text.")
+
+
+class SearchFilesArgs(BaseModel):
+    """Arguments for regex/text search across workspace files."""
+
+    pattern: str = Field(..., min_length=1, description="Regex or substring pattern to search.")
+    path: str = Field(default=".", description="Root directory or file to search.")
+    glob_pattern: str = Field(default="*", description="Filename glob filter, e.g. '*.py'.")
+
+
+class HttpRequestArgs(BaseModel):
+    """Arguments for sending structured HTTP requests during API testing."""
+
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] = Field(
+        default="GET", description="HTTP method."
+    )
+    url: str = Field(..., min_length=1, description="Target HTTP/HTTPS URL.")
+    headers: dict[str, str] = Field(default_factory=dict, description="Optional request headers.")
+    json_body: Any = Field(default=None, description="Optional JSON request payload.")
+    body: str | None = Field(default=None, description="Optional raw text request body.")
+    timeout_seconds: int = Field(default=15, ge=1, le=120, description="Request timeout seconds.")
 
 
 class ListDirArgs(BaseModel):
@@ -276,10 +307,31 @@ class ToolRegistry:
             handler=self._exec_write_file,
         )
         self.register_pydantic_tool(
+            name="edit_file",
+            description="Perform exact search-and-replace editing on an existing file.",
+            args_model=EditFileArgs,
+            handler=self._exec_edit_file,
+        )
+        self.register_pydantic_tool(
+            name="search_files",
+            description="Search workspace files with a regex pattern and return matching lines.",
+            args_model=SearchFilesArgs,
+            handler=self._exec_search_files,
+        )
+        self.register_pydantic_tool(
             name="list_dir",
             description="List files and subdirectories in a directory.",
             args_model=ListDirArgs,
             handler=self._exec_list_dir,
+        )
+        self.register_pydantic_tool(
+            name="http_request",
+            description=(
+                "Send an HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD) "
+                "to inspect or test API endpoints."
+            ),
+            args_model=HttpRequestArgs,
+            handler=self._exec_http_request,
         )
 
         if self.browser is not None:
@@ -464,6 +516,101 @@ class ToolRegistry:
             for entry in sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
         ]
         return json.dumps({"path": str(path), "entries": entries})
+
+    async def _exec_edit_file(self, args: BaseModel) -> str:
+        assert isinstance(args, EditFileArgs)
+        path, in_workspace = self._resolve_path(args.path)
+        if not in_workspace:
+            approved = await self.approval_gate.request_approval(
+                "edit_file", f"Edit file outside workspace: {path}"
+            )
+            if not approved:
+                return json.dumps({"blocked": True, "reason": "Approval denied for external edit."})
+        if not path.is_file():
+            return json.dumps({"error": f"File not found: {args.path}"})
+
+        text = path.read_text(encoding="utf-8", errors="replace")
+        occurrences = text.count(args.target)
+        if occurrences == 0:
+            return json.dumps({"error": "Target text not found in file."})
+        updated = text.replace(args.target, args.replacement)
+        path.write_text(updated, encoding="utf-8")
+        return json.dumps({"path": str(path), "replacements": occurrences})
+
+    async def _exec_search_files(self, args: BaseModel) -> str:
+        assert isinstance(args, SearchFilesArgs)
+        root, in_workspace = self._resolve_path(args.path)
+        if not in_workspace:
+            approved = await self.approval_gate.request_approval(
+                "search_files", f"Search outside workspace: {root}"
+            )
+            if not approved:
+                return json.dumps(
+                    {"blocked": True, "reason": "Approval denied for external search."}
+                )
+        if not root.exists():
+            return json.dumps({"error": f"Path not found: {args.path}"})
+
+        ignored_dirs = {
+            ".git",
+            ".venv",
+            "__pycache__",
+            "node_modules",
+            ".browser_profile",
+            ".artifacts",
+        }
+        regex = re.compile(args.pattern)
+        matches: list[dict[str, Any]] = []
+        candidates = [root] if root.is_file() else root.rglob(args.glob_pattern)
+        for file_path in candidates:
+            if not file_path.is_file() or any(part in ignored_dirs for part in file_path.parts):
+                continue
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for idx, line in enumerate(content.splitlines(), start=1):
+                if regex.search(line):
+                    matches.append(
+                        {"file": str(file_path), "line": idx, "text": line[:200]}
+                    )
+                    if len(matches) >= 100:
+                        return json.dumps({"matches": matches, "truncated": True})
+        return json.dumps({"matches": matches, "truncated": False})
+
+    async def _exec_http_request(self, args: BaseModel) -> str:
+        assert isinstance(args, HttpRequestArgs)
+        parsed = urlparse(args.url)
+        host = (parsed.hostname or "").lower()
+        is_local = host in {"127.0.0.1", "localhost", "::1"}
+        if args.method in {"POST", "PUT", "PATCH", "DELETE"} and not is_local:
+            approved = await self.approval_gate.request_approval(
+                "http_request",
+                f"External mutating HTTP {args.method} request to {args.url}",
+            )
+            if not approved:
+                return json.dumps(
+                    {
+                        "blocked": True,
+                        "reason": f"Approval denied for external HTTP {args.method}.",
+                    }
+                )
+
+        async with httpx.AsyncClient(timeout=args.timeout_seconds) as client:
+            resp = await client.request(
+                method=args.method,
+                url=args.url,
+                headers=args.headers or None,
+                json=args.json_body,
+                content=args.body,
+            )
+        return json.dumps(
+            {
+                "status_code": resp.status_code,
+                "headers": dict(resp.headers),
+                "body": resp.text[:8000],
+            }
+        )
 
     async def _exec_browser_navigate(self, args: BaseModel) -> str:
         assert isinstance(args, BrowserNavigateArgs)

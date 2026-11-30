@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, RateLimitError
 from pydantic import BaseModel, Field
 
 from harness.config import Settings
@@ -86,15 +87,32 @@ class KimiClient:
         self,
         settings: Settings,
         client: AsyncOpenAI | None = None,
+        max_retries: int = 3,
     ) -> None:
         self.settings = settings
         self.model = settings.kimi_model
+        self.max_retries = max_retries
         self.usage = TokenUsage()
         self._client = client or AsyncOpenAI(
             api_key=settings.moonshot_api_key.get_secret_value() or "missing-key",
             base_url=settings.kimi_base_url.rstrip("/"),
             timeout=settings.request_timeout_seconds,
         )
+
+    async def _call_with_retry(self, fn: Callable[[], Awaitable[Any]]) -> Any:
+        """Retry transient Moonshot API connection, rate-limit, and 5xx errors."""
+        delay = 1.0
+        for attempt in range(self.max_retries):
+            try:
+                return await fn()
+            except (APIConnectionError, RateLimitError):
+                if attempt >= self.max_retries - 1:
+                    raise
+            except APIStatusError as exc:
+                if exc.status_code < 500 or attempt >= self.max_retries - 1:
+                    raise
+            await asyncio.sleep(delay)
+            delay *= 2
 
     async def close(self) -> None:
         """Close the underlying HTTP client."""
@@ -132,7 +150,9 @@ class KimiClient:
     ) -> KimiResponse:
         """Execute a standard (non-streaming) chat completion request."""
         kwargs = self._build_kwargs(messages, tools, temperature, max_tokens, stream=False)
-        completion = await self._client.chat.completions.create(**kwargs)
+        completion = await self._call_with_retry(
+            lambda: self._client.chat.completions.create(**kwargs)
+        )
         choice = completion.choices[0]
         message = choice.message
 
@@ -169,7 +189,9 @@ class KimiClient:
     ) -> KimiResponse:
         """Stream a chat completion, invoking `on_token` and assembling tool calls."""
         kwargs = self._build_kwargs(messages, tools, temperature, max_tokens, stream=True)
-        stream = await self._client.chat.completions.create(**kwargs)
+        stream = await self._call_with_retry(
+            lambda: self._client.chat.completions.create(**kwargs)
+        )
 
         content_parts: list[str] = []
         tool_buffers: dict[int, dict[str, str]] = {}
