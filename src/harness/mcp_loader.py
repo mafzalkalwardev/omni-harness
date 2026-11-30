@@ -84,9 +84,7 @@ class MCPLoader:
                 )
                 await session.initialize()
                 self._sessions[server_name] = session
-                registered.extend(
-                    await self.register_session_tools(server_name, session, registry)
-                )
+                registered.extend(await self.register_session_tools(server_name, session, registry))
             except Exception as exc:
                 self.errors[server_name] = f"{type(exc).__name__}: {exc}"
 
@@ -123,8 +121,7 @@ class MCPLoader:
                 continue
             full_name = f"mcp__{server_name}__{tool_name}"
             description = (
-                getattr(tool, "description", None)
-                or f"MCP tool {tool_name} ({server_name})"
+                getattr(tool, "description", None) or f"MCP tool {tool_name} ({server_name})"
             )
             schema = getattr(tool, "inputSchema", None) or {"type": "object", "properties": {}}
 

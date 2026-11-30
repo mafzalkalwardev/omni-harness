@@ -13,6 +13,19 @@ from pydantic import BaseModel, Field
 from harness.config import Settings
 
 
+def normalize_openai_base_url(url: str) -> str:
+    """Return an OpenAI SDK base URL.
+
+    OpenRouter's host is ``https://openrouter.ai``. The Chat Completions API
+    lives at ``/api/v1``, and the OpenAI SDK appends ``/chat/completions`` to
+    whatever base it is given, so a bare host is expanded to that path.
+    """
+    cleaned = url.strip().rstrip("/")
+    if cleaned.lower() in {"https://openrouter.ai", "http://openrouter.ai"}:
+        return f"{cleaned}/api/v1"
+    return cleaned
+
+
 class TokenUsage(BaseModel):
     """Accumulated token accounting across model turns."""
 
@@ -95,7 +108,7 @@ class KimiClient:
         self.usage = TokenUsage()
         self._client = client or AsyncOpenAI(
             api_key=settings.moonshot_api_key.get_secret_value() or "missing-key",
-            base_url=settings.kimi_base_url.rstrip("/"),
+            base_url=normalize_openai_base_url(settings.kimi_base_url),
             timeout=settings.request_timeout_seconds,
         )
 
@@ -189,9 +202,7 @@ class KimiClient:
     ) -> KimiResponse:
         """Stream a chat completion, invoking `on_token` and assembling tool calls."""
         kwargs = self._build_kwargs(messages, tools, temperature, max_tokens, stream=True)
-        stream = await self._call_with_retry(
-            lambda: self._client.chat.completions.create(**kwargs)
-        )
+        stream = await self._call_with_retry(lambda: self._client.chat.completions.create(**kwargs))
 
         content_parts: list[str] = []
         tool_buffers: dict[int, dict[str, str]] = {}

@@ -136,8 +136,7 @@ class AgentLoop:
         summary_msg = {
             "role": "system",
             "content": (
-                f"[Context Compaction Summary of {len(middle)} earlier messages]\n"
-                f"{summary_text}"
+                f"[Context Compaction Summary of {len(middle)} earlier messages]\n{summary_text}"
             ),
         }
         compacted = [system_msg, summary_msg, *tail]
@@ -191,9 +190,7 @@ class AgentLoop:
             else:
                 response = await self.kimi.chat(messages=messages, tools=openai_tools)
 
-            await self.memory.record_usage(
-                sid, response.prompt_tokens, response.completion_tokens
-            )
+            await self.memory.record_usage(sid, response.prompt_tokens, response.completion_tokens)
 
             assistant_msg = response.to_assistant_message()
             messages.append(assistant_msg)

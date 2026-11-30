@@ -4,7 +4,8 @@
 
 ## Core Capabilities
 
-- Reasoning Engine: `src/harness/kimi_client.py` (`KimiClient`) — async OpenAI-compatible client for `kimi-k3` with function calling, token streaming, and usage accounting.
+- Reasoning Engine: `src/harness/kimi_client.py` (`KimiClient`) — async OpenAI-compatible client with function calling, token streaming, and usage accounting. Free default is OpenRouter (`KIMI_BASE_URL=https://openrouter.ai`, expanded to `https://openrouter.ai/api/v1`, model `openrouter/free`). Named free alternatives, when listed: `moonshotai/kimi-k2:free` and `qwen/qwen3-coder:free`. Moonshot direct uses `https://api.moonshot.ai/v1`. Local Ollama uses `http://127.0.0.1:11434/v1`.
+- OpenCode routing: `opencode.json` sends `opencode serve` through OpenRouter at `https://openrouter.ai/api/v1` using `{env:MOONSHOT_API_KEY}` and `openrouter/free` (plus the named free models above), so the main loop and delegated coding both run without a paid Moonshot bill.
 - Multi-File Coding Sub-Agent: `src/harness/opencode_bridge.py` (`OpenCodeBridge`) — async `httpx` wrapper around `opencode serve` REST APIs (`/session`, `/message`, `/diff`) for repository-scale edits and terminal tasks.
 - Real Browser Automation: `src/harness/browser.py` (`BrowserManager`) — persistent Chromium context exposing `browser_navigate` (ARIA + distilled Markdown), `browser_interact`, `browser_screenshot`, and read-only `browser_eval_js`.
 - Local Primitives & Safety Gate: `src/harness/tools.py` (`ToolRegistry`, `ApprovalGate`) — Pydantic-validated `run_bash`, `read_file`, `write_file`, `list_dir` with human-in-the-loop approval for destructive shell commands and external form submissions.

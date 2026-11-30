@@ -33,7 +33,7 @@ flowchart LR
 ## Key Capabilities & Entity Definitions
 
 - **Omni-Harness (`harness.loop.AgentLoop`)**: An async Python orchestration runtime that coordinates reasoning, tool execution, automatic context compaction, and per-step checkpoint recovery.
-- **Kimi K3 Tool Calling (`harness.kimi_client.KimiClient`)**: An async OpenAI-compatible client targeting Moonshot AI (`https://moonshot.ai`) with structured function calling, token streaming, and prompt/completion usage accounting. See the [Moonshot AI Kimi Documentation](https://platform.moonshot.ai/docs).
+- **Kimi Tool Calling (`harness.kimi_client.KimiClient`)**: An async OpenAI-compatible client with structured function calling, token streaming, and prompt/completion usage accounting. The free default is [OpenRouter](https://openrouter.ai/docs/guides/features/compatibility) (`https://openrouter.ai`, model `openrouter/free`). The same client also talks to Moonshot directly or to local Ollama.
 - **OpenCode Server Bridge (`harness.opencode_bridge.OpenCodeBridge`)**: An async `httpx` client wrapping `opencode serve` REST endpoints (`POST /session`, `POST /session/{id}/message`, `GET /session/{id}/diff`) to delegate repository-scale refactors to a **sandboxed coding agent**. See the [OpenCode Server Documentation](https://opencode.ai/docs).
 - **Playwright Browser Manager (`harness.browser.BrowserManager`)**: A persistent Chromium automation layer exposing four token-efficient tools: `browser_navigate` (distilled Markdown + ARIA accessibility tree), `browser_interact` (`click`, `fill`, `press`, `scroll`), `browser_screenshot` (`.artifacts/`), and read-only `browser_eval_js`.
 - **MCP Tool Loader (`harness.mcp_loader.MCPLoader`)**: Dynamically connects to stdio [Model Context Protocol](https://modelcontextprotocol.io/) servers defined in `mcp_servers.json` and exposes their tools as `mcp__<server>__<tool>`.
@@ -66,7 +66,9 @@ playwright install chromium
 
 ```bash
 cp .env.example .env
-# Add your MOONSHOT_API_KEY in .env
+# Free path: put an OpenRouter key (sk-or-v1-...) in MOONSHOT_API_KEY.
+# .env.example already sets KIMI_BASE_URL=https://openrouter.ai and
+# KIMI_MODEL=openrouter/free
 opencode serve --port 4096
 ```
 
@@ -76,6 +78,43 @@ opencode serve --port 4096
 omni doctor
 omni run "Inspect this repository, run pytest, and summarize any failing checks."
 omni chat
+```
+
+## Inference Providers
+
+`KimiClient` and OpenCode Server both speak the OpenAI Chat Completions API. Use the same provider for the Python loop and for `opencode.json`, so delegated coding stays on the same free or local route.
+
+### Free: OpenRouter
+
+1. Create a key at [openrouter.ai/keys](https://openrouter.ai/keys). It starts with `sk-or-v1-`.
+2. Put it in `.env` as `MOONSHOT_API_KEY`. Do not commit `.env`.
+3. Keep these values:
+
+```bash
+KIMI_BASE_URL=https://openrouter.ai
+KIMI_MODEL=openrouter/free
+```
+
+`KimiClient` expands a bare OpenRouter host to `https://openrouter.ai/api/v1` before calling the OpenAI SDK. `openrouter/free` stays on OpenRouter's zero-price pool and accepts tool calls. When the catalog lists them, switch `KIMI_MODEL` to `moonshotai/kimi-k2:free` or `qwen/qwen3-coder:free`; both are already declared in `opencode.json`. OpenCode Server reads the same key via `{env:MOONSHOT_API_KEY}` and posts to `https://openrouter.ai/api/v1`. OpenRouter's free tier is rate limited.
+
+### Moonshot direct
+
+```bash
+MOONSHOT_API_KEY=your_moonshot_key
+KIMI_BASE_URL=https://api.moonshot.ai/v1
+KIMI_MODEL=kimi-k2
+```
+
+Keys come from the [Moonshot console](https://platform.moonshot.ai/console/api-keys). Point `opencode.json` at the same base URL and model if OpenCode should use Moonshot too.
+
+### Local Ollama
+
+Start `ollama serve`, pull a model, and point the harness at Ollama's OpenAI-compatible endpoint. Any non-empty `MOONSHOT_API_KEY` satisfies the CLI check; Ollama does not validate it.
+
+```bash
+MOONSHOT_API_KEY=ollama
+KIMI_BASE_URL=http://127.0.0.1:11434/v1
+KIMI_MODEL=qwen2.5-coder
 ```
 
 ## Real-World Prompt Examples
@@ -106,9 +145,9 @@ Omni-Harness enforces defense-in-depth before executing side effects:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `MOONSHOT_API_KEY` | `""` | Moonshot AI API key for Kimi inference |
-| `KIMI_MODEL` | `kimi-k3` | Kimi model identifier |
-| `KIMI_BASE_URL` | `https://moonshot.ai` | OpenAI-compatible Moonshot API base URL |
+| `MOONSHOT_API_KEY` | `""` | OpenRouter key for the free path, a Moonshot key for direct Kimi, or any non-empty placeholder (for example `ollama`) for local Ollama |
+| `KIMI_MODEL` | `kimi-k3` | Model id. `.env.example` uses `openrouter/free`. Named alternatives, when listed: `moonshotai/kimi-k2:free`, `qwen/qwen3-coder:free` |
+| `KIMI_BASE_URL` | `https://moonshot.ai` | OpenAI-compatible base. Free: `https://openrouter.ai` (client calls `/api/v1`). Moonshot: `https://api.moonshot.ai/v1`. Ollama: `http://127.0.0.1:11434/v1` |
 | `OPENCODE_SERVER_URL` | `http://127.0.0.1:4096` | Running `opencode serve` endpoint |
 | `OPENCODE_SERVER_PASSWORD` | `""` | Optional HTTP Basic Auth password for OpenCode |
 | `BROWSER_HEADLESS` | `true` | Run Playwright Chromium headless (`false` for `--headed`) |

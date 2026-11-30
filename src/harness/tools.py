@@ -355,8 +355,7 @@ class ToolRegistry:
             self.register_pydantic_tool(
                 name="browser_screenshot",
                 description=(
-                    "Capture a viewport screenshot to `.artifacts/` "
-                    "and return the saved file path."
+                    "Capture a viewport screenshot to `.artifacts/` and return the saved file path."
                 ),
                 args_model=BrowserScreenshotArgs,
                 handler=self._exec_browser_screenshot,
@@ -571,9 +570,7 @@ class ToolRegistry:
                 continue
             for idx, line in enumerate(content.splitlines(), start=1):
                 if regex.search(line):
-                    matches.append(
-                        {"file": str(file_path), "line": idx, "text": line[:200]}
-                    )
+                    matches.append({"file": str(file_path), "line": idx, "text": line[:200]})
                     if len(matches) >= 100:
                         return json.dumps({"matches": matches, "truncated": True})
         return json.dumps({"matches": matches, "truncated": False})

@@ -1,4 +1,5 @@
 """Generate Omni-Harness logo.png and icon.png using Pillow + math."""
+
 from __future__ import annotations
 
 import math

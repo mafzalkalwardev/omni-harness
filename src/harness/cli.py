@@ -19,7 +19,7 @@ from harness.kimi_client import KimiClient
 from harness.loop import AgentLoop, LoopEvent
 from harness.mcp_loader import MCPLoader
 from harness.memory import MemoryStore
-from harness.opencode_bridge import OpenCodeBridge, OpenCodeError
+from harness.opencode_bridge import OpenCodeBridge
 from harness.tools import ApprovalGate, ToolRegistry
 
 app = typer.Typer(
@@ -175,6 +175,21 @@ async def _interactive_chat(settings: Settings, session_id: str | None, stream: 
         await memory.close()
 
 
+def _opencode_health_detail(settings: Settings, health: dict[str, Any]) -> str:
+    """Summarize a health payload without dumping an HTML document into the table."""
+    url = settings.opencode_server_url
+    raw = health.get("raw")
+    if isinstance(raw, str) and (len(raw) > 160 or raw.lstrip().lower().startswith("<!")):
+        return (
+            f"Reachable at {url}, but the body was not JSON ({len(raw)} bytes). "
+            "Check OPENCODE_SERVER_URL."
+        )
+    rendered = str(health)
+    if len(rendered) > 180:
+        rendered = rendered[:177] + "..."
+    return f"Healthy at {url}: {rendered}"
+
+
 async def _run_doctor(settings: Settings) -> list[tuple[str, str, str]]:
     checks: list[tuple[str, str, str]] = []
 
@@ -216,16 +231,16 @@ async def _run_doctor(settings: Settings) -> list[tuple[str, str, str]]:
     bridge = OpenCodeBridge(settings)
     try:
         health: dict[str, Any] = await bridge.health_check()
-        checks.append(
-            ("OpenCode Server", "PASS", f"Healthy at {settings.opencode_server_url}: {health}")
-        )
-    except OpenCodeError as exc:
+        checks.append(("OpenCode Server", "PASS", _opencode_health_detail(settings, health)))
+    except Exception as exc:
         checks.append(
             (
                 "OpenCode Server",
                 "WARN",
                 f"Unavailable at {settings.opencode_server_url} ({exc}). "
-                "Start with: opencode serve",
+                "Start with: opencode serve --port 4096. "
+                "If it is already running, confirm OPENCODE_SERVER_PASSWORD "
+                "matches the server HTTP basic auth password.",
             )
         )
     finally:

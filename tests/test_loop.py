@@ -218,9 +218,7 @@ async def test_approval_gate_blocks_destructive_commands_and_form_submits(tmp_pa
     assert len(decisions) == 2
 
     # Non-destructive command executes normally.
-    safe_out = json.loads(
-        await registry.execute("run_bash", {"command": 'python -c "print(42)"'})
-    )
+    safe_out = json.loads(await registry.execute("run_bash", {"command": 'python -c "print(42)"'}))
     assert safe_out["exit_code"] == 0
     assert safe_out["stdout"].strip() == "42"
 
@@ -269,9 +267,7 @@ async def test_mcp_loader_registers_and_invokes_dynamic_tools(tmp_path: Path) ->
             )
 
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-            return SimpleNamespace(
-                content=[SimpleNamespace(text=f"{name}:{arguments['text']}")]
-            )
+            return SimpleNamespace(content=[SimpleNamespace(text=f"{name}:{arguments['text']}")])
 
     registry = ToolRegistry(workspace_dir=tmp_path)
     loader = MCPLoader(tmp_path / "missing.json")

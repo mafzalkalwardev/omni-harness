@@ -105,6 +105,17 @@ class OpenCodeBridge:
         except ValueError:
             return {"status": "ok", "raw": response.text}
 
+    @staticmethod
+    def _is_html_document(data: Any) -> bool:
+        """True when a decoded payload is the OpenCode web UI rather than JSON."""
+        if not isinstance(data, dict):
+            return False
+        raw = data.get("raw")
+        if not isinstance(raw, str):
+            return False
+        stripped = raw.lstrip().lower()
+        return stripped.startswith("<!doctype html") or stripped.startswith("<html")
+
     async def health_check(self) -> dict[str, Any]:
         """Verify OpenCode server health (`/global/health` with `/health` fallback)."""
         try:
@@ -113,6 +124,12 @@ class OpenCodeBridge:
             if exc.status_code != 404:
                 raise
             data = await self._request("GET", "/health")
+
+        # Newer `opencode serve` builds mount the API under `/api` and return
+        # the web UI for `/global/health`. Follow that to the JSON health route
+        # so an auth failure is reported instead of treated as a healthy page.
+        if self._is_html_document(data):
+            data = await self._request("GET", "/api/global/health")
         return data if isinstance(data, dict) else {"healthy": True, "raw": data}
 
     async def create_session(self, title: str | None = None) -> OpenCodeSession:

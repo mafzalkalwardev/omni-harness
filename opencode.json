@@ -1,21 +1,28 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "provider": {
-    "moonshot": {
+    "openrouter": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Moonshot AI (Kimi)",
+      "name": "OpenRouter",
       "options": {
-        "baseURL": "https://moonshot.ai",
+        "baseURL": "https://openrouter.ai/api/v1",
         "apiKey": "{env:MOONSHOT_API_KEY}"
       },
       "models": {
-        "kimi-k3": {
-          "name": "Kimi K3",
-          "tool_call": true,
-          "reasoning": true
+        "openrouter/free": {
+          "name": "OpenRouter Free Router",
+          "tool_call": true
+        },
+        "moonshotai/kimi-k2:free": {
+          "name": "Kimi K2 (free)",
+          "tool_call": true
+        },
+        "qwen/qwen3-coder:free": {
+          "name": "Qwen3 Coder (free)",
+          "tool_call": true
         }
       }
     }
   },
-  "model": "moonshot/kimi-k3"
+  "model": "openrouter/openrouter/free"
 }

@@ -101,6 +101,45 @@ async def test_delegate_task_sends_auth_and_collects_diffs() -> None:
     assert deleted_sessions == ["sess-123"]
 
 
+async def test_health_check_follows_html_ui_to_api_route() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/global/health":
+            return httpx.Response(200, content=b"<!doctype html><html></html>")
+        if request.url.path == "/api/global/health":
+            return httpx.Response(200, json={"healthy": True, "version": "1.2.0"})
+        return httpx.Response(500)
+
+    transport = httpx.MockTransport(handler)
+    async with OpenCodeBridge(_settings(), transport=transport) as bridge:
+        result = await bridge.health_check()
+
+    assert result == {"healthy": True, "version": "1.2.0"}
+    assert calls == ["/global/health", "/api/global/health"]
+
+
+async def test_request_handles_empty_and_non_json_bodies() -> None:
+    def empty_health(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/global/health":
+            return httpx.Response(200, content=b"")
+        return httpx.Response(500, text="unexpected")
+
+    transport = httpx.MockTransport(empty_health)
+    async with OpenCodeBridge(_settings(), transport=transport) as bridge:
+        assert await bridge.health_check() == {"status": "ok"}
+
+    def plain_text(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not-json")
+
+    transport = httpx.MockTransport(plain_text)
+    async with OpenCodeBridge(_settings(), transport=transport) as bridge:
+        result = await bridge._request("GET", "/global/health")
+
+    assert result == {"status": "ok", "raw": "not-json"}
+
+
 async def test_api_and_connection_errors() -> None:
     def error_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/session":
