@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "moonshot": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Moonshot AI (Kimi)",
+      "options": {
+        "baseURL": "https://moonshot.ai",
+        "apiKey": "{env:MOONSHOT_API_KEY}"
+      },
+      "models": {
+        "kimi-k3": {
+          "name": "Kimi K3",
+          "tool_call": true,
+          "reasoning": true
+        }
+      }
+    }
+  },
+  "model": "moonshot/kimi-k3"
+}

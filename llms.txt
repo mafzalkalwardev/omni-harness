@@ -1,0 +1,13 @@
+# Omni-Harness
+
+> Production-ready, general-purpose autonomous AI agent harness in Python combining Moonshot AI's Kimi API, OpenCode Server, Playwright Chromium automation, MCP tools, and SQLite persistence.
+
+## Core Capabilities
+
+- Reasoning Engine: `src/harness/kimi_client.py` (`KimiClient`) — async OpenAI-compatible client for `kimi-k3` with function calling, token streaming, and usage accounting.
+- Multi-File Coding Sub-Agent: `src/harness/opencode_bridge.py` (`OpenCodeBridge`) — async `httpx` wrapper around `opencode serve` REST APIs (`/session`, `/message`, `/diff`) for repository-scale edits and terminal tasks.
+- Real Browser Automation: `src/harness/browser.py` (`BrowserManager`) — persistent Chromium context exposing `browser_navigate` (ARIA + distilled Markdown), `browser_interact`, `browser_screenshot`, and read-only `browser_eval_js`.
+- Local Primitives & Safety Gate: `src/harness/tools.py` (`ToolRegistry`, `ApprovalGate`) — Pydantic-validated `run_bash`, `read_file`, `write_file`, `list_dir` with human-in-the-loop approval for destructive shell commands and external form submissions.
+- Extensibility: `src/harness/mcp_loader.py` (`MCPLoader`) — dynamic Model Context Protocol (MCP) tool registration from `mcp_servers.json`.
+- Orchestration & Persistence: `src/harness/loop.py` (`AgentLoop`) & `src/harness/memory.py` (`MemoryStore`) — async ReAct loop with context compaction and SQLite checkpoints (`.harness_state.db`).
+- CLI: `src/harness/cli.py` — `omni run "<task>"`, `omni chat`, and `omni doctor`.
