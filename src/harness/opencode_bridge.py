@@ -99,8 +99,11 @@ class OpenCodeBridge:
             raise OpenCodeAPIError(response.status_code, response.text)
 
         if not response.content:
-            return None
-        return response.json()
+            return {"status": "ok"}
+        try:
+            return response.json()
+        except ValueError:
+            return {"status": "ok", "raw": response.text}
 
     async def health_check(self) -> dict[str, Any]:
         """Verify OpenCode server health (`/global/health` with `/health` fallback)."""
