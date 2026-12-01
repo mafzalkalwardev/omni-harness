@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -11,17 +12,25 @@ from pydantic import BaseModel, Field
 from harness.config import Settings
 from harness.kimi_client import KimiClient
 from harness.memory import MemoryStore
-from harness.tools import ToolRegistry
+from harness.tools import READ_ONLY_TOOLS, ToolRegistry
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Omni-Harness, an autonomous general-purpose AI agent powered by Moonshot Kimi. "
-    "You can solve coding, research, and web automation tasks using:\n"
-    "1. Local tools: `run_bash`, `read_file`, `write_file`, `list_dir`.\n"
-    "2. Playwright browser tools: `browser_navigate`, `browser_interact`, "
-    "`browser_screenshot`, `browser_eval_js`.\n"
-    "3. OpenCode Server sub-agent: `opencode_delegate` for complex multi-file coding/refactors.\n"
-    "4. Any dynamically loaded MCP tools (`mcp__*`).\n"
-    "Verify file edits and outcomes factually before reporting completion."
+    "You are Omni-Harness, an autonomous agent. Solve the task with tools, then report facts.\n"
+    "Local: run_bash, read_file, write_file, edit_file, search_files, list_dir, http_request.\n"
+    "Browser: browser_navigate, browser_interact, browser_screenshot, browser_eval_js.\n"
+    "Coding delegate: opencode_delegate. MCP tools are named mcp__*.\n"
+    "Plan with todo_write. Save facts with memory_save and recall them with memory_search.\n"
+    "For several independent lookups, call spawn_workers. Track rows with tracker_upsert "
+    "and tracker_query. Load a procedure with load_playbook. "
+    "Record checks with record_acceptance. Queue a later run with schedule_task.\n"
+    "The run journal is written automatically; inspect_journal summarizes it.\n"
+    "Destructive shell commands and form submissions wait for approval. "
+    "Verify edits before you say the task is done."
+)
+
+WORKER_SYSTEM_PROMPT = (
+    "You are a read-only Omni worker. Use read_file, list_dir, and search_files only. "
+    "Return a short factual report. Do not claim that you edited files."
 )
 
 
@@ -56,6 +65,9 @@ class AgentRunResult(BaseModel):
     total_tokens: int
     compactions: int = 0
     reached_max_iterations: bool = False
+    stop_reason: Literal["completed", "max_iterations", "budget_exceeded", "cost_exceeded"] = (
+        "completed"
+    )
 
 
 class AgentLoop:
@@ -76,10 +88,106 @@ class AgentLoop:
         self.memory = memory
         self.system_prompt = system_prompt
         self.on_event = on_event
+        self._journal_path: Path | None = None
+        self._budget_baseline = 0
+        self._cost_baseline = 0.0
 
     def _emit(self, step: int, kind: LoopEventKind, **data: Any) -> None:
         if self.on_event is not None:
             self.on_event(LoopEvent(step=step, kind=kind, data=data))
+        self._append_journal(step, kind, data)
+
+    def _append_journal(self, step: int, kind: str, data: dict[str, Any]) -> None:
+        if self._journal_path is None or kind == "token":
+            return
+        try:
+            self._journal_path.parent.mkdir(parents=True, exist_ok=True)
+            line = json.dumps({"step": step, "kind": kind, "data": data}, default=str)
+            with self._journal_path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except OSError:
+            return
+
+    async def _resume_orphan_tool_calls(
+        self, session_id: str, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Finish tool calls that were saved but never got a result, such as a killed approval."""
+        idx = len(messages) - 1
+        while idx >= 0 and messages[idx].get("role") == "tool":
+            idx -= 1
+        if idx < 0 or messages[idx].get("role") != "assistant":
+            return messages
+        tool_calls = messages[idx].get("tool_calls") or []
+        if not tool_calls:
+            return messages
+        answered = {
+            msg.get("tool_call_id") for msg in messages[idx + 1 :] if msg.get("role") == "tool"
+        }
+        for tc in tool_calls:
+            tc_id = str(tc.get("id") or "")
+            if not tc_id or tc_id in answered:
+                continue
+            function = tc.get("function") or {}
+            name = str(function.get("name") or "")
+            try:
+                arguments = json.loads(function.get("arguments") or "{}")
+            except json.JSONDecodeError as exc:
+                raw_result = json.dumps({"error": f"Invalid tool JSON arguments: {exc}"})
+            else:
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                self.tools.approval_gate.tool_call_id = tc_id
+                raw_result = await self.tools.execute(name, arguments)
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "name": name,
+                "content": self.compact_tool_output(
+                    raw_result, self.settings.tool_output_max_chars
+                ),
+            }
+            messages.append(tool_msg)
+            await self.memory.append_message(session_id, tool_msg)
+        return messages
+
+    async def _run_worker(self, task: str) -> str:
+        """Run one read-only sub-agent and return its report."""
+        child_tools = ToolRegistry(
+            workspace_dir=self.settings.resolved_workspace_dir(),
+            approval_gate=self.tools.approval_gate,
+        )
+        child_tools.restrict_to(READ_ONLY_TOOLS)
+        child_budget = 0
+        if self.settings.max_total_tokens:
+            spent = (
+                self.kimi.usage.prompt_tokens + self.kimi.usage.completion_tokens
+            ) - self._budget_baseline
+            child_budget = self.settings.max_total_tokens - spent
+            if child_budget <= 0:
+                return "Stopped: token budget already used."
+        if self.settings.max_cost_usd:
+            spent_cost = self.kimi.usage.cost_usd - self._cost_baseline
+            if spent_cost >= self.settings.max_cost_usd:
+                return "Stopped: cost budget already used."
+        child_settings = self.settings.model_copy(
+            update={
+                "max_iterations": self.settings.worker_max_steps,
+                "max_total_tokens": child_budget,
+            }
+        )
+        child_memory = MemoryStore(":memory:")
+        try:
+            child = AgentLoop(
+                settings=child_settings,
+                kimi=self.kimi,
+                tools=child_tools,
+                memory=child_memory,
+                system_prompt=WORKER_SYSTEM_PROMPT,
+            )
+            result = await child.run(task, stream=False)
+            return result.final_answer or "(worker returned no text)"
+        finally:
+            await child_memory.close()
 
     @staticmethod
     def compact_tool_output(output: str, max_chars: int) -> str:
@@ -160,20 +268,65 @@ class AgentLoop:
             messages.append(sys_msg)
             await self.memory.append_message(sid, sys_msg)
 
-        user_msg = {"role": "user", "content": task}
-        messages.append(user_msg)
-        await self.memory.append_message(sid, user_msg)
-
         openai_tools = self.tools.to_openai_tools()
         compactions = 0
         final_answer = ""
         reached_max = False
         steps_executed = 0
+        stop_reason: Literal["completed", "max_iterations", "budget_exceeded", "cost_exceeded"] = (
+            "completed"
+        )
 
         start_prompt_tokens = self.kimi.usage.prompt_tokens
         start_completion_tokens = self.kimi.usage.completion_tokens
+        self._budget_baseline = start_prompt_tokens + start_completion_tokens
+        self._cost_baseline = self.kimi.usage.cost_usd
+        self.tools.session_id = sid
+        self.tools.approval_gate.session_id = sid
+        self.tools.approval_gate.memory = self.memory
+        self.tools.bind_workers(self._run_worker, concurrency=self.settings.worker_concurrency)
+        self._journal_path = self.settings.artifacts_dir / "runs" / f"{sid}.jsonl"
+        messages = await self._resume_orphan_tool_calls(sid, messages)
+        user_msg = {"role": "user", "content": task}
+        messages.append(user_msg)
+        await self.memory.append_message(sid, user_msg)
 
         for step in range(1, self.settings.max_iterations + 1):
+            spent_tokens = (
+                self.kimi.usage.prompt_tokens
+                + self.kimi.usage.completion_tokens
+                - self._budget_baseline
+            )
+            if self.settings.max_total_tokens and spent_tokens >= self.settings.max_total_tokens:
+                stop_reason = "budget_exceeded"
+                final_answer = (
+                    f"Stopped: token budget of {self.settings.max_total_tokens} "
+                    f"reached after {spent_tokens} tokens."
+                )
+                await self.memory.save_checkpoint(
+                    sid,
+                    step=max(step - 1, 0),
+                    state={"status": "budget_exceeded", "message_count": len(messages)},
+                    summary=final_answer,
+                )
+                self._emit(step, "final", content=final_answer, stop_reason=stop_reason)
+                break
+            spent_cost = self.kimi.usage.cost_usd - self._cost_baseline
+            if self.settings.max_cost_usd and spent_cost >= self.settings.max_cost_usd:
+                stop_reason = "cost_exceeded"
+                final_answer = (
+                    f"Stopped: cost budget of ${self.settings.max_cost_usd:.4f} "
+                    f"reached after ${spent_cost:.4f}."
+                )
+                await self.memory.save_checkpoint(
+                    sid,
+                    step=max(step - 1, 0),
+                    state={"status": "cost_exceeded", "message_count": len(messages)},
+                    summary=final_answer,
+                )
+                self._emit(step, "final", content=final_answer, stop_reason=stop_reason)
+                break
+
             steps_executed = step
             messages, did_compact = await self.maybe_compact_history(sid, messages, step)
             if did_compact:
@@ -216,6 +369,7 @@ class AgentLoop:
                     raw_result = json.dumps({"error": f"Invalid tool JSON arguments: {exc}"})
                 else:
                     self._emit(step, "tool_call", name=tc.name, arguments=parsed_args)
+                    self.tools.approval_gate.tool_call_id = tc.id
                     raw_result = await self.tools.execute(tc.name, parsed_args)
 
                 compact_result = self.compact_tool_output(
@@ -245,6 +399,7 @@ class AgentLoop:
             self._emit(step, "checkpoint", status="in_progress")
         else:
             reached_max = True
+            stop_reason = "max_iterations"
             final_answer = (
                 f"Reached maximum iteration limit ({self.settings.max_iterations}) "
                 "before completing the task."
@@ -268,4 +423,5 @@ class AgentLoop:
             total_tokens=prompt_delta + completion_delta,
             compactions=compactions,
             reached_max_iterations=reached_max,
+            stop_reason=stop_reason,
         )

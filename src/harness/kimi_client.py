@@ -13,6 +13,31 @@ from pydantic import BaseModel, Field
 from harness.config import Settings
 
 
+def response_cost(
+    usage: Any, prompt_tokens: int, completion_tokens: int, settings: Settings
+) -> float:
+    """Return the provider cost, or an estimate from configured per-million rates."""
+    raw = getattr(usage, "cost", None)
+    if raw is None:
+        raw = getattr(usage, "total_cost", None)
+    if raw is None:
+        extra = getattr(usage, "model_extra", None)
+        if isinstance(extra, dict):
+            raw = extra.get("cost")
+    if raw is not None:
+        return float(raw)
+    return (prompt_tokens / 1_000_000 * settings.prompt_usd_per_million) + (
+        completion_tokens / 1_000_000 * settings.completion_usd_per_million
+    )
+
+
+def model_unavailable(exc: APIStatusError) -> bool:
+    """True when another model id might succeed for this API error."""
+    if exc.status_code in {402, 404}:
+        return True
+    return exc.status_code == 400 and "model" in str(exc).lower()
+
+
 def normalize_openai_base_url(url: str) -> str:
     """Return an OpenAI SDK base URL.
 
@@ -33,12 +58,20 @@ class TokenUsage(BaseModel):
     completion_tokens: int = 0
     total_tokens: int = 0
     requests: int = 0
+    cost_usd: float = 0.0
 
-    def add(self, prompt_tokens: int, completion_tokens: int, total_tokens: int = 0) -> None:
+    def add(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None:
         """Add usage metrics from a single completion response."""
         self.prompt_tokens += prompt_tokens
         self.completion_tokens += completion_tokens
         self.total_tokens += total_tokens or (prompt_tokens + completion_tokens)
+        self.cost_usd += cost_usd
         self.requests += 1
 
 
@@ -131,6 +164,30 @@ class KimiClient:
         """Close the underlying HTTP client."""
         await self._client.close()
 
+    async def _create_completion(self, kwargs: dict[str, Any]) -> Any:
+        """Call the chat API, switching to a fallback model when the primary is unavailable."""
+        models = [self.model]
+        for name in self.settings.fallback_models():
+            if name not in models:
+                models.append(name)
+        last_error: APIStatusError | None = None
+        for model_name in models:
+            kwargs["model"] = model_name
+            try:
+                result = await self._call_with_retry(
+                    lambda: self._client.chat.completions.create(**kwargs)
+                )
+            except APIStatusError as exc:
+                last_error = exc
+                if model_unavailable(exc) and model_name != models[-1]:
+                    continue
+                raise
+            self.model = model_name
+            return result
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("No model was configured.")
+
     def _build_kwargs(
         self,
         messages: list[dict[str, Any]],
@@ -163,9 +220,7 @@ class KimiClient:
     ) -> KimiResponse:
         """Execute a standard (non-streaming) chat completion request."""
         kwargs = self._build_kwargs(messages, tools, temperature, max_tokens, stream=False)
-        completion = await self._call_with_retry(
-            lambda: self._client.chat.completions.create(**kwargs)
-        )
+        completion = await self._create_completion(kwargs)
         choice = completion.choices[0]
         message = choice.message
 
@@ -181,7 +236,8 @@ class KimiClient:
         prompt_tokens = int(getattr(completion.usage, "prompt_tokens", 0) or 0)
         completion_tokens = int(getattr(completion.usage, "completion_tokens", 0) or 0)
         total_tokens = int(getattr(completion.usage, "total_tokens", 0) or 0)
-        self.usage.add(prompt_tokens, completion_tokens, total_tokens)
+        cost_usd = response_cost(completion.usage, prompt_tokens, completion_tokens, self.settings)
+        self.usage.add(prompt_tokens, completion_tokens, total_tokens, cost_usd)
 
         return KimiResponse(
             content=message.content or "",
@@ -202,7 +258,7 @@ class KimiClient:
     ) -> KimiResponse:
         """Stream a chat completion, invoking `on_token` and assembling tool calls."""
         kwargs = self._build_kwargs(messages, tools, temperature, max_tokens, stream=True)
-        stream = await self._call_with_retry(lambda: self._client.chat.completions.create(**kwargs))
+        stream = await self._create_completion(kwargs)
 
         content_parts: list[str] = []
         tool_buffers: dict[int, dict[str, str]] = {}
@@ -210,9 +266,11 @@ class KimiClient:
         prompt_tokens = 0
         completion_tokens = 0
         total_tokens = 0
+        last_usage: Any = None
 
         async for chunk in stream:
             if getattr(chunk, "usage", None) is not None:
+                last_usage = chunk.usage
                 prompt_tokens = int(getattr(chunk.usage, "prompt_tokens", 0) or 0)
                 completion_tokens = int(getattr(chunk.usage, "completion_tokens", 0) or 0)
                 total_tokens = int(getattr(chunk.usage, "total_tokens", 0) or 0)
@@ -251,7 +309,8 @@ class KimiClient:
             for idx, buf in sorted(tool_buffers.items())
         ]
 
-        self.usage.add(prompt_tokens, completion_tokens, total_tokens)
+        cost_usd = response_cost(last_usage, prompt_tokens, completion_tokens, self.settings)
+        self.usage.add(prompt_tokens, completion_tokens, total_tokens, cost_usd)
         return KimiResponse(
             content="".join(content_parts),
             tool_calls=tool_calls,

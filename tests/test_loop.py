@@ -76,6 +76,7 @@ async def test_agent_loop_executes_tools_and_persists_checkpoints(tmp_path: Path
     settings = Settings(
         workspace_dir=tmp_path,
         harness_db_path=tmp_path / ".harness_state.db",
+        artifacts_dir=tmp_path / "artifacts",
         require_approval=True,
     )
     fake_openai = _FakeOpenAI(
@@ -288,3 +289,12 @@ def test_cli_doctor_runs_cleanly(tmp_path: Path, monkeypatch: Any) -> None:
     assert res.exit_code == 1
     assert "Omni-Harness Doctor" in res.stdout
     assert "Moonshot API Key" in res.stdout
+
+
+def test_cli_without_command_opens_repl(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MOONSHOT_API_KEY", "")
+    runner = CliRunner()
+    res = runner.invoke(app, [])
+    assert res.exit_code == 1
+    assert "MOONSHOT_API_KEY" in res.stdout

@@ -24,10 +24,18 @@ from harness.tools import ApprovalGate, ToolRegistry
 
 app = typer.Typer(
     name="omni",
-    help="Omni-Harness: Autonomous AI agent for Moonshot Kimi, OpenCode, and Playwright.",
-    no_args_is_help=True,
+    help="Omni-Harness: interactive agent for files, shell, browser, and OpenCode.",
+    no_args_is_help=False,
+    invoke_without_command=True,
 )
 console = Console()
+
+
+@app.callback()
+def main(ctx: typer.Context) -> None:
+    """Open the interactive agent. With no command, this starts the REPL."""
+    if ctx.invoked_subcommand is None:
+        chat()
 
 
 def _cli_approval_prompt(tool_name: str, reason: str) -> bool:
@@ -78,6 +86,8 @@ async def _execute_task(
             approval_gate=gate,
             browser=browser,
             opencode=opencode,
+            memory=memory,
+            artifacts_dir=settings.artifacts_dir,
         )
         await mcp_loader.load_into_registry(registry)
 
@@ -95,6 +105,7 @@ async def _execute_task(
                 title=(
                     f"Session {result.session_id} | "
                     f"Steps: {result.steps} | Tokens: {result.total_tokens}"
+                    + ("" if result.stop_reason == "completed" else f" | {result.stop_reason}")
                 ),
                 border_style="green",
             )
@@ -105,6 +116,164 @@ async def _execute_task(
         await opencode.close()
         await kimi.close()
         await memory.close()
+
+
+def _print_repl_banner(settings: Settings, session_id: str, mcp_count: int) -> None:
+    workspace = settings.resolved_workspace_dir()
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    "[bold]Omni[/bold]  [dim]interactive agent[/dim]",
+                    f"[dim]model[/dim]      {settings.kimi_model}",
+                    f"[dim]workspace[/dim]  {workspace}",
+                    f"[dim]session[/dim]    {session_id}",
+                    f"[dim]mcp tools[/dim]  {mcp_count}",
+                    "",
+                    "[dim]Ask for a task in plain language. /help lists commands.[/dim]",
+                ]
+            ),
+            border_style="cyan",
+            title="omni",
+            padding=(1, 2),
+        )
+    )
+
+
+def _print_repl_help() -> None:
+    console.print(
+        "\n".join(
+            [
+                "[bold]/help[/bold]            Show these commands",
+                "[bold]/exit[/bold]            Leave Omni",
+                "[bold]/new[/bold]             Start a fresh session",
+                "[bold]/sessions[/bold]        List recent sessions",
+                "[bold]/resume <id>[/bold]     Continue a saved session",
+                "[bold]/history[/bold]         Show recent messages in this session",
+                "[bold]/checkpoints[/bold]     Show saved step checkpoints",
+                "[bold]/approvals[/bold]       Show approvals interrupted before a decision",
+                "[bold]/schedules[/bold]       Show queued follow-ups",
+                "[bold]/run-due[/bold]         Run follow-ups whose time has arrived",
+                "[bold]/usage[/bold]           Show token and cost usage for this process",
+            ]
+        )
+    )
+
+
+async def _repl_command(
+    command: str,
+    *,
+    memory: MemoryStore,
+    kimi: KimiClient,
+    state: dict[str, str],
+    loop: AgentLoop | None = None,
+    stream: bool = True,
+) -> bool:
+    """Handle a slash command. Return True when the REPL should exit."""
+    parts = command.split(maxsplit=1)
+    name = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if name in {"/exit", "/quit"}:
+        return True
+    if name == "/help":
+        _print_repl_help()
+        return False
+    if name == "/usage":
+        usage = kimi.usage.model_dump()
+        console.print(
+            f"requests {usage['requests']}  "
+            f"prompt {usage['prompt_tokens']}  "
+            f"completion {usage['completion_tokens']}  "
+            f"total {usage['total_tokens']}  "
+            f"cost ${usage['cost_usd']:.4f}"
+        )
+        return False
+    if name == "/new":
+        state["sid"] = await memory.create_session(title="Interactive Chat")
+        console.print(f"[green]New session[/green] {state['sid']}")
+        return False
+    if name == "/sessions":
+        sessions = await memory.list_sessions(limit=10)
+        if not sessions:
+            console.print("[dim]No sessions yet.[/dim]")
+            return False
+        for item in sessions:
+            marker = "←" if item["id"] == state["sid"] else " "
+            console.print(f"{marker} [bold]{item['id']}[/bold]  {item['title']}")
+        return False
+    if name == "/resume":
+        if not arg:
+            console.print("[yellow]Usage:[/yellow] /resume <session-id>")
+            return False
+        existing = await memory.get_session(arg)
+        if existing is None:
+            console.print(f"[red]No session[/red] {arg}")
+            return False
+        state["sid"] = arg
+        console.print(f"[green]Resumed[/green] {arg}  {existing['title']}")
+        return False
+    if name == "/history":
+        messages = await memory.get_messages(state["sid"])
+        visible = [
+            msg
+            for msg in messages
+            if msg.get("role") in {"user", "assistant"} and (msg.get("content") or "").strip()
+        ]
+        if not visible:
+            console.print("[dim]No messages yet.[/dim]")
+            return False
+        for msg in visible[-8:]:
+            text = str(msg.get("content") or "").replace("\n", " ")
+            if len(text) > 140:
+                text = text[:137] + "..."
+            color = "green" if msg["role"] == "user" else "white"
+            console.print(f"[{color}]{msg['role']}[/{color}] {text}")
+        return False
+    if name == "/checkpoints":
+        checkpoints = await memory.list_checkpoints(state["sid"])
+        if not checkpoints:
+            console.print("[dim]No checkpoints yet.[/dim]")
+            return False
+        for item in checkpoints[:8]:
+            console.print(f"[dim]step {item.get('step', '?')}[/dim] {item.get('summary', '')}")
+        return False
+    if name == "/approvals":
+        pending = await memory.list_pending_approvals()
+        if not pending:
+            console.print("[dim]No interrupted approvals.[/dim]")
+            return False
+        for item in pending:
+            console.print(
+                f"[bold]#{item['id']}[/bold] {item['tool_name']}  "
+                f"session {item.get('session_id') or '-'}  {item['reason']}"
+            )
+        return False
+    if name == "/schedules":
+        queued = await memory.list_schedules()
+        if not queued:
+            console.print("[dim]No queued follow-ups.[/dim]")
+            return False
+        for item in queued:
+            preview = str(item["prompt"])[:80]
+            console.print(f"[bold]#{item['id']}[/bold] due {item['run_at']}  {preview}")
+        return False
+    if name == "/run-due":
+        if loop is None:
+            console.print("[yellow]The scheduler is not available in this session.[/yellow]")
+            return False
+        due = await memory.list_due_schedules()
+        if not due:
+            console.print("[dim]Nothing is due.[/dim]")
+            return False
+        for item in due:
+            console.print(f"[cyan]Scheduled #{item['id']}[/cyan] {item['prompt'][:120]}")
+            await loop.run(str(item["prompt"]), session_id=state["sid"], stream=stream)
+            await memory.finish_schedule(int(item["id"]))
+        return False
+
+    console.print(f"[yellow]Unknown command[/yellow] {name}. Type [bold]/help[/bold].")
+    return False
 
 
 async def _interactive_chat(settings: Settings, session_id: str | None, stream: bool) -> None:
@@ -126,47 +295,75 @@ async def _interactive_chat(settings: Settings, session_id: str | None, stream: 
             approval_gate=gate,
             browser=browser,
             opencode=opencode,
+            memory=memory,
+            artifacts_dir=settings.artifacts_dir,
         )
         loaded_mcp = await mcp_loader.load_into_registry(registry)
+        state = {"sid": sid}
+        saw_stream = False
+
+        def _on_event(event: LoopEvent) -> None:
+            nonlocal saw_stream
+            if event.kind == "token":
+                text = str(event.data.get("text", ""))
+                if text:
+                    saw_stream = True
+                    console.print(text, end="")
+                return
+            if event.kind == "final" and saw_stream:
+                console.print()
+                return
+            _render_event(event)
+
         loop = AgentLoop(
             settings=settings,
             kimi=kimi,
             tools=registry,
             memory=memory,
-            on_event=_render_event,
+            on_event=_on_event,
         )
 
-        console.print(
-            Panel(
-                f"Session: [bold]{sid}[/bold] | Model: [bold]{settings.kimi_model}[/bold] | "
-                f"MCP Tools: {len(loaded_mcp)}\n"
-                "Commands: [cyan]/history[/cyan], [cyan]/checkpoints[/cyan], "
-                "[cyan]/usage[/cyan], [cyan]/exit[/cyan]",
-                title="Omni-Harness Interactive Chat",
-                border_style="blue",
+        _print_repl_banner(settings, state["sid"], len(loaded_mcp))
+        pending = await memory.list_pending_approvals()
+        due = await memory.list_due_schedules()
+        if pending:
+            console.print(
+                f"[yellow]{len(pending)} approval(s) were interrupted.[/yellow] "
+                "Resume that session and the action is asked again. See /approvals."
             )
-        )
+        if due:
+            console.print(f"[yellow]{len(due)} scheduled task(s) are due.[/yellow] Type /run-due.")
 
         while True:
-            user_input = console.input("[bold green]you>[/bold green] ").strip()
+            try:
+                user_input = console.input("[bold cyan]❯[/bold cyan] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
+                break
             if not user_input:
                 continue
-            if user_input in {"/exit", "/quit", "exit", "quit"}:
-                break
-            if user_input == "/usage":
-                console.print(kimi.usage.model_dump())
-                continue
-            if user_input == "/history":
-                msgs = await memory.get_messages(sid)
-                console.print(f"Messages in session {sid}: {len(msgs)}")
-                continue
-            if user_input == "/checkpoints":
-                cps = await memory.list_checkpoints(sid)
-                console.print(cps)
+            if user_input.startswith("/"):
+                if await _repl_command(
+                    user_input,
+                    memory=memory,
+                    kimi=kimi,
+                    state=state,
+                    loop=loop,
+                    stream=stream,
+                ):
+                    break
                 continue
 
-            result = await loop.run(task=user_input, session_id=sid, stream=stream)
-            console.print(Markdown(result.final_answer or "_(no text response)_"))
+            saw_stream = False
+            try:
+                result = await loop.run(task=user_input, session_id=state["sid"], stream=stream)
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Interrupted.[/yellow]")
+                continue
+            if not saw_stream:
+                console.print()
+                console.print(Markdown(result.final_answer or "_(no text response)_"))
+                console.print()
     finally:
         await mcp_loader.close()
         await browser.close()
@@ -314,7 +511,7 @@ def chat(
     no_approve: bool = typer.Option(
         False, "--no-approve", help="Disable interactive approval prompts."
     ),
-    stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream model tokens."),
+    stream: bool = typer.Option(True, "--stream/--no-stream", help="Stream model tokens."),
 ) -> None:
     """Start an interactive multi-turn agent chat session."""
     settings = get_settings()

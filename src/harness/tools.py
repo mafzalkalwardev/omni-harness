@@ -16,6 +16,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from harness.browser import BrowserManager
+from harness.memory import MemoryStore
 from harness.opencode_bridge import OpenCodeBridge, OpenCodeError
 
 ApprovalCallback = Callable[[str, str], Awaitable[bool] | bool]
@@ -137,6 +138,146 @@ class BrowserEvalJsArgs(BaseModel):
     script: str = Field(..., min_length=1, description="Read-only JavaScript expression.")
 
 
+class MemorySaveArgs(BaseModel):
+    """Arguments for saving a cross-session fact."""
+
+    topic: str = Field(..., min_length=1, description="Short label for the fact.")
+    content: str = Field(..., min_length=1, description="Fact to remember.")
+
+
+class MemorySearchArgs(BaseModel):
+    """Arguments for searching saved facts."""
+
+    query: str = Field(..., min_length=1, description="Text to match against topic or content.")
+
+
+class TodoItem(BaseModel):
+    """One checklist entry."""
+
+    id: str = Field(..., min_length=1, description="Stable id, such as '1' or 'tests'.")
+    content: str = Field(..., min_length=1, description="What still needs doing.")
+    status: Literal["pending", "in_progress", "done"] = Field(default="pending")
+
+
+class TodoWriteArgs(BaseModel):
+    """Arguments for replacing the session checklist."""
+
+    todos: list[TodoItem] = Field(..., description="Full checklist. Replaces the previous one.")
+
+
+class TrackerUpsertArgs(BaseModel):
+    """Arguments for writing one shared tracker row."""
+
+    table: str = Field(..., min_length=1, description="Tracker table name.")
+    key: str = Field(..., min_length=1, description="Row key, unique within the table.")
+    data: dict[str, Any] = Field(default_factory=dict, description="JSON fields for this row.")
+
+
+class TrackerQueryArgs(BaseModel):
+    """Arguments for reading a tracker table."""
+
+    table: str = Field(..., min_length=1, description="Tracker table name.")
+
+
+class SpawnWorkersArgs(BaseModel):
+    """Arguments for fanning a job out to read-only workers."""
+
+    tasks: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=8,
+        description="Independent research tasks. Workers cannot edit files or spawn more workers.",
+    )
+
+
+class LoadPlaybookArgs(BaseModel):
+    """Arguments for loading a named procedure."""
+
+    name: str = Field(..., min_length=1, description="Playbook name, such as repo-survey.")
+
+
+class AcceptanceArgs(BaseModel):
+    """Arguments for recording whether a check passed."""
+
+    statement: str = Field(..., min_length=1, description="What was checked.")
+    passed: bool = Field(..., description="True when the check succeeded.")
+
+
+class ScheduleTaskArgs(BaseModel):
+    """Arguments for queuing a follow-up prompt."""
+
+    prompt: str = Field(..., min_length=1, description="Task to run when it is due.")
+    delay_minutes: int = Field(
+        default=60,
+        ge=0,
+        le=10080,
+        description="Minutes from now. 0 means the task is due immediately.",
+    )
+
+
+class InspectJournalArgs(BaseModel):
+    """Arguments for summarizing the run journal."""
+
+    session_id: str | None = Field(
+        default=None, description="Session to inspect. Defaults to the active session."
+    )
+
+
+BUILTIN_PLAYBOOKS: dict[str, str] = {
+    "repo-survey": (
+        "Survey the repository.\n"
+        "1. list_dir the workspace root.\n"
+        "2. read the main entry files and note what each module does.\n"
+        "3. Reply with a short architecture summary. Do not edit files."
+    ),
+    "verify-tests": (
+        "Verify the project tests.\n"
+        "1. search_files for test functions.\n"
+        "2. run_bash pytest if a tests directory exists.\n"
+        "3. Report pass/fail counts and the first failure. Do not change code unless asked."
+    ),
+    "review-diff": (
+        "Review the current git diff.\n"
+        "1. run_bash git status and git diff.\n"
+        "2. List bugs, missing tests, and risky commands.\n"
+        "3. Do not commit or push."
+    ),
+    "web-check": (
+        "Check a web page.\n"
+        "1. browser_navigate to the URL in the task.\n"
+        "2. Extract the facts that were asked for.\n"
+        "3. browser_screenshot if the page looks wrong."
+    ),
+    "fan-out": (
+        "Split independent research across workers.\n"
+        "1. todo_write one item per unit of work.\n"
+        "2. spawn_workers with one read-only task per item.\n"
+        "3. tracker_upsert a row per result, then summarize what is still pending."
+    ),
+}
+
+READ_ONLY_TOOLS = frozenset({"read_file", "list_dir", "search_files"})
+WorkerRunner = Callable[[str], Awaitable[str]]
+
+
+def summarize_journal(path: Path) -> dict[str, Any]:
+    """Count run-journal entries by kind. Invalid lines are counted, not executed."""
+    counts: dict[str, int] = {}
+    if not path.is_file():
+        return {"path": str(path), "entries": 0, "kinds": counts}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            kind = "invalid"
+        else:
+            kind = str(item.get("kind", "unknown")) if isinstance(item, dict) else "invalid"
+        counts[kind] = counts.get(kind, 0) + 1
+    return {"path": str(path), "entries": sum(counts.values()), "kinds": counts}
+
+
 class ApprovalGate:
     """Human-in-the-loop safety gate for destructive commands and external form submissions."""
 
@@ -144,9 +285,13 @@ class ApprovalGate:
         self,
         require_approval: bool = True,
         callback: ApprovalCallback | None = None,
+        memory: MemoryStore | None = None,
     ) -> None:
         self.require_approval = require_approval
         self.callback = callback
+        self.memory = memory
+        self.session_id: str | None = None
+        self.tool_call_id: str | None = None
 
     @staticmethod
     def is_destructive_command(command: str) -> str | None:
@@ -175,15 +320,34 @@ class ApprovalGate:
         return None
 
     async def request_approval(self, tool_name: str, reason: str) -> bool:
-        """Evaluate whether a gated action may proceed."""
+        """Evaluate whether a gated action may proceed.
+
+        A decision already stored for this tool call is reused after a restart.
+        A pending row is written before the prompt so a killed process can be reviewed.
+        """
         if not self.require_approval:
             return True
+        approval_id: int | None = None
+        if self.memory is not None and self.tool_call_id:
+            existing = await self.memory.find_approval(self.session_id, self.tool_call_id)
+            if existing is not None and existing["status"] in {"approved", "denied"}:
+                return existing["status"] == "approved"
+            if existing is not None:
+                approval_id = int(existing["id"])
+        if self.memory is not None and approval_id is None:
+            approval_id = await self.memory.create_approval(
+                tool_name,
+                reason,
+                session_id=self.session_id,
+                tool_call_id=self.tool_call_id,
+            )
         if self.callback is None:
             return False
         decision = self.callback(tool_name, reason)
-        if inspect.isawaitable(decision):
-            return bool(await decision)
-        return bool(decision)
+        approved = bool(await decision) if inspect.isawaitable(decision) else bool(decision)
+        if self.memory is not None and approval_id is not None:
+            await self.memory.resolve_approval(approval_id, approved)
+        return approved
 
 
 @dataclass
@@ -217,13 +381,31 @@ class ToolRegistry:
         approval_gate: ApprovalGate | None = None,
         browser: BrowserManager | None = None,
         opencode: OpenCodeBridge | None = None,
+        memory: MemoryStore | None = None,
+        artifacts_dir: str | Path = ".artifacts",
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.approval_gate = approval_gate or ApprovalGate(require_approval=True)
         self.browser = browser
         self.opencode = opencode
+        self.memory = memory
+        if memory is not None:
+            self.approval_gate.memory = memory
+        self.artifacts_dir = Path(artifacts_dir)
+        self.session_id: str | None = None
+        self._worker_runner: WorkerRunner | None = None
+        self._worker_concurrency = 4
         self._tools: dict[str, ToolDefinition] = {}
         self._register_builtin_tools()
+
+    def bind_workers(self, runner: WorkerRunner, concurrency: int = 4) -> None:
+        """Attach the parent loop's read-only worker runner."""
+        self._worker_runner = runner
+        self._worker_concurrency = max(1, concurrency)
+
+    def restrict_to(self, names: frozenset[str]) -> None:
+        """Drop every tool whose name is not in `names`."""
+        self._tools = {key: value for key, value in self._tools.items() if key in names}
 
     def register_tool(
         self,
@@ -323,6 +505,72 @@ class ToolRegistry:
             description="List files and subdirectories in a directory.",
             args_model=ListDirArgs,
             handler=self._exec_list_dir,
+        )
+        self.register_pydantic_tool(
+            name="memory_save",
+            description="Remember a fact for later sessions.",
+            args_model=MemorySaveArgs,
+            handler=self._exec_memory_save,
+        )
+        self.register_pydantic_tool(
+            name="memory_search",
+            description="Search facts saved with memory_save.",
+            args_model=MemorySearchArgs,
+            handler=self._exec_memory_search,
+        )
+        self.register_pydantic_tool(
+            name="todo_write",
+            description="Replace this session's checklist. Send the full list each time.",
+            args_model=TodoWriteArgs,
+            handler=self._exec_todo_write,
+        )
+        self.register_pydantic_tool(
+            name="tracker_upsert",
+            description="Write one row in the shared work tracker so progress can be resumed.",
+            args_model=TrackerUpsertArgs,
+            handler=self._exec_tracker_upsert,
+        )
+        self.register_pydantic_tool(
+            name="tracker_query",
+            description="Read every row in one shared tracker table.",
+            args_model=TrackerQueryArgs,
+            handler=self._exec_tracker_query,
+        )
+        self.register_pydantic_tool(
+            name="spawn_workers",
+            description=(
+                "Run up to 8 independent research tasks at once. "
+                "Each worker can only read and search files, then returns a report."
+            ),
+            args_model=SpawnWorkersArgs,
+            handler=self._exec_spawn_workers,
+        )
+        self.register_pydantic_tool(
+            name="load_playbook",
+            description=(
+                "Load a named procedure: repo-survey, verify-tests, review-diff, "
+                "web-check, or fan-out. A playbooks/<name>.md file overrides the built-in text."
+            ),
+            args_model=LoadPlaybookArgs,
+            handler=self._exec_load_playbook,
+        )
+        self.register_pydantic_tool(
+            name="record_acceptance",
+            description="Record whether an acceptance check passed.",
+            args_model=AcceptanceArgs,
+            handler=self._exec_record_acceptance,
+        )
+        self.register_pydantic_tool(
+            name="schedule_task",
+            description="Queue a follow-up prompt. delay_minutes=0 makes it due immediately.",
+            args_model=ScheduleTaskArgs,
+            handler=self._exec_schedule_task,
+        )
+        self.register_pydantic_tool(
+            name="inspect_journal",
+            description="Summarize this session's run journal by event kind.",
+            args_model=InspectJournalArgs,
+            handler=self._exec_inspect_journal,
         )
         self.register_pydantic_tool(
             name="http_request",
@@ -659,3 +907,98 @@ class ToolRegistry:
             return res.model_dump_json()
         except OpenCodeError as exc:
             return json.dumps({"error": str(exc)})
+
+    async def _exec_memory_save(self, args: BaseModel) -> str:
+        assert isinstance(args, MemorySaveArgs)
+        if self.memory is None:
+            return json.dumps({"error": "Memory is not attached to this tool registry."})
+        row_id = await self.memory.add_memory(args.topic, args.content)
+        return json.dumps({"saved": True, "id": row_id, "topic": args.topic})
+
+    async def _exec_memory_search(self, args: BaseModel) -> str:
+        assert isinstance(args, MemorySearchArgs)
+        if self.memory is None:
+            return json.dumps({"error": "Memory is not attached to this tool registry."})
+        rows = await self.memory.search_memories(args.query)
+        return json.dumps({"matches": rows})
+
+    async def _exec_todo_write(self, args: BaseModel) -> str:
+        assert isinstance(args, TodoWriteArgs)
+        if self.memory is None or not self.session_id:
+            return json.dumps({"error": "No active session for the checklist."})
+        items = [
+            {"id": item.id, "content": item.content, "status": item.status} for item in args.todos
+        ]
+        await self.memory.replace_todos(self.session_id, items)
+        return json.dumps({"session_id": self.session_id, "todos": items})
+
+    async def _exec_tracker_upsert(self, args: BaseModel) -> str:
+        assert isinstance(args, TrackerUpsertArgs)
+        if self.memory is None:
+            return json.dumps({"error": "Memory is not attached to this tool registry."})
+        await self.memory.tracker_upsert(args.table, args.key, args.data)
+        return json.dumps({"table": args.table, "key": args.key, "upserted": True})
+
+    async def _exec_tracker_query(self, args: BaseModel) -> str:
+        assert isinstance(args, TrackerQueryArgs)
+        if self.memory is None:
+            return json.dumps({"error": "Memory is not attached to this tool registry."})
+        rows = await self.memory.tracker_list(args.table)
+        return json.dumps({"table": args.table, "rows": rows})
+
+    async def _exec_spawn_workers(self, args: BaseModel) -> str:
+        assert isinstance(args, SpawnWorkersArgs)
+        if self._worker_runner is None:
+            return json.dumps({"error": "Worker fan-out is not available in this runtime."})
+        runner = self._worker_runner
+        semaphore = asyncio.Semaphore(self._worker_concurrency)
+
+        async def _one(index: int, task: str) -> dict[str, Any]:
+            async with semaphore:
+                try:
+                    report = await runner(task)
+                except Exception as exc:
+                    return {"index": index, "task": task, "error": f"{type(exc).__name__}: {exc}"}
+            return {"index": index, "task": task, "report": report}
+
+        results = await asyncio.gather(*(_one(i, task) for i, task in enumerate(args.tasks)))
+        return json.dumps({"workers": results})
+
+    async def _exec_load_playbook(self, args: BaseModel) -> str:
+        assert isinstance(args, LoadPlaybookArgs)
+        name = args.name.strip().removesuffix(".md")
+        file_path = self.workspace_dir / "playbooks" / f"{name}.md"
+        if file_path.is_file():
+            text = file_path.read_text(encoding="utf-8")
+            return json.dumps({"name": name, "source": str(file_path), "steps": text})
+        builtin = BUILTIN_PLAYBOOKS.get(name)
+        if builtin is None:
+            return json.dumps(
+                {"error": f"Unknown playbook '{name}'.", "available": sorted(BUILTIN_PLAYBOOKS)}
+            )
+        return json.dumps({"name": name, "source": "builtin", "steps": builtin})
+
+    async def _exec_record_acceptance(self, args: BaseModel) -> str:
+        assert isinstance(args, AcceptanceArgs)
+        if self.memory is None:
+            return json.dumps({"error": "Memory is not attached to this tool registry."})
+        topic = f"acceptance:{self.session_id or 'global'}"
+        content = f"{'PASS' if args.passed else 'FAIL'}: {args.statement}"
+        row_id = await self.memory.add_memory(topic, content)
+        return json.dumps({"recorded": True, "id": row_id, "passed": args.passed})
+
+    async def _exec_schedule_task(self, args: BaseModel) -> str:
+        assert isinstance(args, ScheduleTaskArgs)
+        if self.memory is None:
+            return json.dumps({"error": "Memory is not attached to this tool registry."})
+        scheduled = await self.memory.schedule_task(args.prompt, args.delay_minutes)
+        return json.dumps(scheduled)
+
+    async def _exec_inspect_journal(self, args: BaseModel) -> str:
+        assert isinstance(args, InspectJournalArgs)
+        session_id = args.session_id or self.session_id
+        if not session_id:
+            return json.dumps({"error": "No session id for the journal."})
+        summary = summarize_journal(self.artifacts_dir / "runs" / f"{session_id}.jsonl")
+        summary["session_id"] = session_id
+        return json.dumps(summary)
